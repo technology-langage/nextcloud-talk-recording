@@ -15,7 +15,7 @@ import threading
 from datetime import datetime
 from secrets import token_urlsafe
 from shutil import disk_usage
-from time import sleep
+from time import monotonic, sleep
 from urllib.parse import urlparse
 
 import websocket
@@ -452,6 +452,221 @@ class SeleniumHelper:
         return result
 
 
+# langage（2026-12-03）：録画の表示を話し方で自動で切り替える。
+#  - 会議に入る処理の中ではブラウザに触れない（ここで表示を変えると録画係のブラウザが
+#    固まり、録画が始まらなかった）。録画が始まってから別の流れ（_langageLoop）で行う
+#  - 録画開始の10秒後、相手が1人以上いれば、まず全員を並べる表示（グリッド）にする
+#  - そのあとは話し方で切り替える
+#    - 直近40秒に3秒以上話した人が1人だけで、その人が20秒以上話していれば、
+#      話している人を大きく映す表示（スピーカー）にする（話し合いはグリッドのまま）
+#    - 直近20秒に3秒以上話した人が2人以上いれば、グリッドに戻す
+#    - グリッドにしてから30秒、スピーカーにしてから15秒は切り替えない。画面共有の
+#      あいだと、終わってからも同じ時間は切り替えない（共有中の表示は Talk に任せる）
+#  - ログには切り替えとエラーだけを書く。名前・セッションIDは書かず P1, P2 … の番号で書く
+#  - ブラウザが応答しなくなったら、その旨をログに出す
+LANGAGE_WATCH_SCRIPT = r'''
+    if (window.__langage) {
+        return 'watch already installed'
+    }
+    const t0 = Date.now()
+    const w = { log: [], models: () => -1 }
+    window.__langage = w
+    const push = (text) => {
+        w.log.push(Math.round((Date.now() - t0) / 1000) + 's ' + text)
+        if (w.log.length > 1000) {
+            w.log.splice(0, 500)
+        }
+    }
+    w.push = push
+
+    // 画面のエラーは最初の20件だけ書く
+    let notices = 0
+    const notice = (text) => {
+        if (notices < 20) {
+            notices++
+            push(text)
+        }
+    }
+    window.addEventListener('error', (event) => notice('page error: ' + String(event.message).slice(0, 300)))
+    window.addEventListener('unhandledrejection', (event) => notice('unhandled rejection: ' + String(event.reason).slice(0, 300)))
+    const originalWarn = console.warn
+    console.warn = function(...args) {
+        try {
+            const text = args.map((arg) => String(arg)).join(' ')
+            if (/Vue|recursive|Maximum/i.test(text)) {
+                notice('warn: ' + text.slice(0, 300))
+            }
+        } catch (exception) {
+        }
+        return originalWarn.apply(this, args)
+    }
+
+    const ids = new Map()
+    const label = (sid) => {
+        if (!ids.has(sid)) {
+            ids.set(sid, 'P' + (ids.size + 1))
+        }
+        return ids.get(sid)
+    }
+    const findCallView = (vnode, depth) => {
+        if (!vnode || depth > 80) {
+            return null
+        }
+        const c = vnode.component
+        if (c) {
+            if (c.setupState && 'callParticipantModels' in c.setupState) {
+                return c
+            }
+            return findCallView(c.subTree, depth + 1)
+        }
+        if (Array.isArray(vnode.children)) {
+            for (const child of vnode.children) {
+                const found = findCallView(child, depth + 1)
+                if (found) {
+                    return found
+                }
+            }
+        }
+        return null
+    }
+    let callViewComponent = null
+    const models = () => {
+        if (!callViewComponent) {
+            callViewComponent = findCallView(OCA.Talk.instance.$.subTree, 0)
+            if (callViewComponent) {
+                push('CallView found')
+            }
+        }
+        return callViewComponent ? (callViewComponent.setupState.callParticipantModels || []) : null
+    }
+    w.models = () => {
+        const list = models()
+        return list ? list.length : -1
+    }
+
+    const pinia = OCA.Talk.instance && OCA.Talk.instance.$pinia
+    const callView = pinia && pinia._s && pinia._s.get('callView')
+
+    // 自動の切り替え（w.auto は切り替えの予約のときに true になる）
+    const GRID_WINDOW = 20000
+    const SOLO_WINDOW = 40000
+    const TURN_MIN = 3
+    const SOLO_MIN = 20
+    const HOLD_GRID = 30000
+    const HOLD_SPEAKER = 15000
+    w.auto = false
+    w.lastSwitch = 0
+    const samples = new Map()
+    const recentCounts = (time, windowMs) => {
+        const counts = []
+        for (const [who, times] of samples) {
+            while (times.length && time - times[0] > SOLO_WINDOW) {
+                times.shift()
+            }
+            const count = times.filter((t) => time - t <= windowMs).length
+            if (count) {
+                counts.push([who, count])
+            }
+        }
+        return counts.sort((a, b) => b[1] - a[1])
+    }
+    const decide = (list, screen, time) => {
+        if (!w.auto || !callView) {
+            return
+        }
+        if (screen) {
+            w.lastSwitch = time
+            return
+        }
+        if (time - w.lastSwitch < (callView.isGrid ? HOLD_GRID : HOLD_SPEAKER)) {
+            return
+        }
+        const turns = recentCounts(time, callView.isGrid ? SOLO_WINDOW : GRID_WINDOW).filter((c) => c[1] >= TURN_MIN)
+        let want = null
+        if (callView.isGrid && turns.length === 1 && turns[0][1] >= SOLO_MIN) {
+            want = false
+        } else if (!callView.isGrid && turns.length >= 2) {
+            want = true
+        }
+        if (want === null) {
+            return
+        }
+        w.lastSwitch = time
+        push('auto: ' + (want ? 'grid' : 'speaker') + ' (' + turns.map((c) => c[0] + ' ' + c[1] + 's').join(', ') + ')')
+        try {
+            callView.setCallViewMode({ token: w.token, isGrid: want })
+            if (callView.isGrid !== want) {
+                push('auto: NOT applied, isGrid=' + callView.isGrid)
+            }
+        } catch (exception) {
+            push('auto error: ' + exception)
+        }
+    }
+
+    let errorLogged = false
+    setInterval(() => {
+        try {
+            const list = models()
+            const time = Date.now()
+            let screen = false
+            if (list) {
+                for (const m of list) {
+                    if (m.attributes.screen) {
+                        screen = true
+                    }
+                    if (m.attributes.speaking) {
+                        const who = label(m.attributes.nextcloudSessionId)
+                        if (!samples.has(who)) {
+                            samples.set(who, [])
+                        }
+                        samples.get(who).push(time)
+                    }
+                }
+                decide(list, screen, time)
+            }
+        } catch (exception) {
+            if (!errorLogged) {
+                errorLogged = true
+                push('watch error: ' + exception)
+            }
+        }
+    }, 1000)
+
+    return 'watch installed; callView store ' + (callView ? 'found' : 'NOT found')
+'''
+
+# 見張りがためた記録を受け取る（読むだけ）。
+LANGAGE_PUMP_SCRIPT = r'''
+    const w = window.__langage
+    if (!w) {
+        return { lines: ['watch missing'], models: -1 }
+    }
+    return { lines: w.log.splice(0), models: w.models() }
+'''
+
+# グリッドへの切り替えを「あとで」行うよう予約するだけで、すぐ返る。
+# 切り替えで画面が固まっても、この呼び出しは止まらない。
+LANGAGE_SWITCH_SCRIPT = r'''
+    const w = window.__langage
+    const pinia = OCA.Talk.instance && OCA.Talk.instance.$pinia
+    const callView = pinia && pinia._s && pinia._s.get('callView')
+    if (!w || !callView) {
+        return 'NOT scheduled (watch or callView store missing)'
+    }
+    setTimeout(() => {
+        try {
+            callView.setCallViewMode({ token: '__TOKEN__', isGrid: true })
+            w.token = '__TOKEN__'
+            w.lastSwitch = Date.now()
+            w.auto = true
+            w.push('grid on, auto on (isGrid=' + callView.isGrid + ')')
+        } catch (exception) {
+            w.push('switch error: ' + exception)
+        }
+    }, 0)
+    return 'scheduled'
+'''
+
 class Participant():
     """
     Wrapper for a real participant in Talk.
@@ -543,10 +758,91 @@ class Participant():
             )
         ''')
 
+        # langage: 会議に入る処理の中ではブラウザに触れない。見張りを置くのも
+        # グリッドへの切り替えも、録画が始まってから別の流れ（_langageLoop）で行う。
+        self._langageLogger = self.seleniumHelper._logger
+        self._langageToken = token
+        self._langageStop = threading.Event()
+        self._langageLock = threading.Lock()
+        self._langageBusySince = None
+        threading.Thread(target=self._langageLoop, daemon=True).start()
+        threading.Thread(target=self._langageWatchdog, daemon=True).start()
+
+    def _langageLoop(self):
+        """
+        langage: 見張り（読むだけ）を置き、2秒ごとに見張りの記録をログへ写す。
+        録画が始まって10秒たち、相手が1人以上いれば（相手の数がわからなければ
+        20秒たてば）グリッドに切り替える。
+        """
+
+        self._langageBusySince = monotonic()
+        try:
+            with self._langageLock:
+                result = self.seleniumHelper.driver.execute_script(LANGAGE_WATCH_SCRIPT)
+            self._langageLogger.info(f'langage: {result}')
+        except Exception as exception:
+            self._langageLogger.warning(f'langage: watch NOT installed ({exception})')
+            return
+        finally:
+            self._langageBusySince = None
+
+        started = monotonic()
+        switched = False
+        while not self._langageStop.wait(2):
+            self._langageBusySince = monotonic()
+            try:
+                with self._langageLock:
+                    data = self.seleniumHelper.driver.execute_script(LANGAGE_PUMP_SCRIPT)
+            except Exception as exception:
+                self._langageLogger.warning(f'langage: could not read the watch ({exception})')
+                return
+            finally:
+                self._langageBusySince = None
+
+            data = data or {}
+            for line in data.get('lines') or []:
+                self._langageLogger.info(f'langage: {line}')
+
+            if switched:
+                continue
+
+            elapsed = monotonic() - started
+            models = data.get('models', -1)
+            if (elapsed >= 10 and models >= 1) or (elapsed >= 20 and models < 0):
+                self._langageLogger.info(f'langage: switching to grid (models={models})')
+                try:
+                    with self._langageLock:
+                        result = self.seleniumHelper.driver.execute_script(
+                            LANGAGE_SWITCH_SCRIPT.replace('__TOKEN__', self._langageToken)
+                        )
+                    self._langageLogger.info(f'langage: switch {result}')
+                except Exception as exception:
+                    self._langageLogger.warning(f'langage: switch NOT scheduled ({exception})')
+                switched = True
+
+    def _langageWatchdog(self):
+        """
+        langage: 見張りの記録を読む呼び出しが10秒以上返ってこなければ、
+        録画係のブラウザが応答していないとログに出す（1回だけ）。
+        """
+
+        reported = False
+        while not self._langageStop.wait(5):
+            busySince = self._langageBusySince
+            if busySince is not None and not reported and monotonic() - busySince > 10:
+                self._langageLogger.warning(f'langage: recording browser NOT responding for {int(monotonic() - busySince)} s')
+                reported = True
+
     def disconnect(self):
         """
         Disconnects from the signaling server.
         """
+
+        # langage: 見張りを止める（ブラウザが固まっていても待ち続けない）
+        if getattr(self, '_langageStop', None):
+            self._langageStop.set()
+            if self._langageLock.acquire(timeout=2):
+                self._langageLock.release()
 
         self.seleniumHelper.execute('''
             OCA.Talk.signalingKill()
