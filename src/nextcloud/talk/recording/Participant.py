@@ -452,6 +452,90 @@ class SeleniumHelper:
         return result
 
 
+# langage（2026-12-03）：会議に入った直後に録画係のブラウザで実行する。
+# 1. 表示をグリッドにする（録画の画面はブラウザに保存したグリッドの好みを読まないため、
+#    Talk の callView の setCallViewMode を直接呼ぶ）。
+# 2. 話し手の様子を1秒ごとに見て、変わったときだけ window.__langageLog にためる
+#    （名前・セッションIDは書かず P1, P2 … の番号で）。自動の切り替えの準備のための記録。
+#    models＝Talk の参加者データの「話している」、dom＝グリッドの枠の目印。
+LANGAGE_SCRIPT = r'''
+    const out = []
+    const pinia = OCA.Talk.instance && OCA.Talk.instance.$pinia
+    const callView = pinia && pinia._s && pinia._s.get('callView')
+    if (callView) {
+        callView.setCallViewMode({ token: '__TOKEN__', isGrid: true })
+        out.push('grid view set')
+    } else {
+        out.push('grid view NOT set (callView store not found)')
+    }
+
+    window.__langageLog = []
+    const t0 = Date.now()
+    const ids = new Map()
+    const label = (sid) => {
+        if (!ids.has(sid)) {
+            ids.set(sid, 'P' + (ids.size + 1))
+        }
+        return ids.get(sid)
+    }
+    const findCallView = (vnode, depth) => {
+        if (!vnode || depth > 80) {
+            return null
+        }
+        const c = vnode.component
+        if (c) {
+            if (c.setupState && 'callParticipantModels' in c.setupState) {
+                return c
+            }
+            return findCallView(c.subTree, depth + 1)
+        }
+        if (Array.isArray(vnode.children)) {
+            for (const child of vnode.children) {
+                const found = findCallView(child, depth + 1)
+                if (found) {
+                    return found
+                }
+            }
+        }
+        return null
+    }
+    let callViewComponent = null
+    let last = ''
+    let errorLogged = false
+    window.__langageTimer = setInterval(() => {
+        try {
+            if (!callViewComponent) {
+                callViewComponent = findCallView(OCA.Talk.instance.$.subTree, 0)
+                if (callViewComponent) {
+                    window.__langageLog.push('CallView found')
+                }
+            }
+            let models = 'n/a'
+            if (callViewComponent) {
+                const list = callViewComponent.setupState.callParticipantModels || []
+                models = list.length + ':' + list.filter((m) => m.attributes.speaking).map((m) => label(m.attributes.nextcloudSessionId)).sort().join(',')
+            }
+            const dom = [...document.querySelectorAll('.video-container.speaking[data-tile-session-id]')].map((e) => label(e.dataset.tileSessionId)).sort().join(',')
+            const grid = callView ? callView.isGrid : 'n/a'
+            const now = 'models=' + models + ' dom=' + dom + ' grid=' + grid
+            if (now !== last) {
+                last = now
+                window.__langageLog.push(Math.round((Date.now() - t0) / 1000) + 's ' + now)
+                if (window.__langageLog.length > 1000) {
+                    window.__langageLog.splice(0, 500)
+                }
+            }
+        } catch (exception) {
+            if (!errorLogged) {
+                errorLogged = true
+                window.__langageLog.push('watch error: ' + exception)
+            }
+        }
+    }, 1000)
+
+    return out.join('; ')
+'''
+
 class Participant():
     """
     Wrapper for a real participant in Talk.
@@ -543,10 +627,45 @@ class Participant():
             )
         ''')
 
+        # langage: 録画を全員を並べる表示（グリッド）にし、話し手の様子を記録し始める
+        # （2026-12-03）。効かなくても録画は今の表示のまま続ける。
+        try:
+            result = self.seleniumHelper.execute(LANGAGE_SCRIPT.replace('__TOKEN__', token))
+            self.seleniumHelper._logger.info(f'langage: {result}')
+        except Exception as exception:
+            self.seleniumHelper._logger.warning(f'langage: grid view NOT set ({exception})')
+
+        self._langageStop = threading.Event()
+        self._langageLock = threading.Lock()
+        threading.Thread(target=self._langageLogLoop, daemon=True).start()
+
+    def _langageLogLoop(self):
+        """
+        langage: ブラウザの中にたまった話し手の記録を5秒ごとに録画サーバーのログへ写す。
+        """
+
+        while not self._langageStop.wait(5):
+            try:
+                with self._langageLock:
+                    lines = self.seleniumHelper.driver.execute_script(
+                        'const l = window.__langageLog || []; window.__langageLog = []; return l'
+                    )
+            except Exception:
+                return
+
+            for line in lines or []:
+                self.seleniumHelper._logger.info(f'langage: {line}')
+
     def disconnect(self):
         """
         Disconnects from the signaling server.
         """
+
+        # langage: 記録の写しを止めてから切る
+        if getattr(self, '_langageStop', None):
+            self._langageStop.set()
+            with self._langageLock:
+                pass
 
         self.seleniumHelper.execute('''
             OCA.Talk.signalingKill()
