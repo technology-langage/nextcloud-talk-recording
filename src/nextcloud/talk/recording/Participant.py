@@ -464,9 +464,20 @@ class SeleniumHelper:
 #      あいだと、終わってからも同じ時間は切り替えない（共有中の表示は Talk に任せる）
 #  - ログには切り替えとエラーだけを書く。名前・セッションIDは書かず P1, P2 … の番号で書く
 #  - ブラウザが応答しなくなったら、その旨をログに出す
+#  - 画面共有中の発表者の小窓（左上のカメラ）は録画に映さない（2026-12-07）
+#  - 録画係の受け取りの接続（カメラ・画面共有）が4秒たってもつながらなければ、
+#    同じ相手の映像をもう一度送ってもらう（2026-12-08）
+#  - 録画開始の10秒後にすでに画面共有が始まっていたら、グリッドにせず共有の表示のままにする（2026-12-08）
 LANGAGE_WATCH_SCRIPT = r'''
     if (window.__langage) {
         return 'watch already installed'
+    }
+    // 画面共有中の発表者の小窓（カメラ）を録画に映さない（langage 2026-12-07）
+    if (!document.getElementById('langage-hide-presenter')) {
+        const style = document.createElement('style')
+        style.id = 'langage-hide-presenter'
+        style.textContent = '.presenter-overlay__container { display: none !important; }'
+        document.head.appendChild(style)
     }
     const t0 = Date.now()
     const w = { log: [], models: () => -1 }
@@ -603,6 +614,49 @@ LANGAGE_WATCH_SCRIPT = r'''
         }
     }
 
+    // つなぎ直し（langage 2026-12-08）：録画係の受け取りの接続（カメラ・画面共有）が
+    // 4秒たってもつながらないときは、同じ相手の映像をもう一度送ってもらう（つながるときは1秒以内）。
+    // Talk は画面共有の受け取りが失敗しても自分ではつなぎ直さないため。
+    // 1つの相手につき5回まで。つながったら、または最後の頼み直しから60秒たったら数え直す。
+    const stuckSince = new WeakMap()
+    const retries = new Map()
+    const STUCK_MS = 4000
+    const RETRY_MAX = 5
+    const watchPeer = (peer, time, who) => {
+        if (!peer || !peer.pc) {
+            return
+        }
+        const ice = peer.pc.iceConnectionState
+        if (ice !== 'new' && ice !== 'checking') {
+            stuckSince.delete(peer)
+            if (ice === 'connected' || ice === 'completed') {
+                retries.delete(peer.id + '/' + peer.type)
+            }
+            return
+        }
+        if (!stuckSince.has(peer)) {
+            stuckSince.set(peer, time)
+            return
+        }
+        if (time - stuckSince.get(peer) < STUCK_MS) {
+            return
+        }
+        const key = peer.id + '/' + peer.type
+        const last = retries.get(key)
+        const count = last && time - last.time < 60000 ? last.count : 0
+        stuckSince.set(peer, time)
+        if (count >= RETRY_MAX) {
+            return
+        }
+        retries.set(key, { count: count + 1, time: time })
+        try {
+            OCA.Talk.SimpleWebRTC.connection.requestOffer(peer.id, peer.type)
+            push('retry ' + peer.type + ' ' + who + ' #' + (count + 1) + ' (ice=' + ice + ')')
+        } catch (exception) {
+            push('retry error: ' + exception)
+        }
+    }
+
     let errorLogged = false
     setInterval(() => {
         try {
@@ -621,6 +675,8 @@ LANGAGE_WATCH_SCRIPT = r'''
                         }
                         samples.get(who).push(time)
                     }
+                    watchPeer(m.attributes.peer, time, label(m.attributes.nextcloudSessionId))
+                    watchPeer(m.attributes.screenPeer, time, label(m.attributes.nextcloudSessionId))
                 }
                 decide(list, screen, time)
             }
@@ -655,11 +711,17 @@ LANGAGE_SWITCH_SCRIPT = r'''
     }
     setTimeout(() => {
         try {
-            callView.setCallViewMode({ token: '__TOKEN__', isGrid: true })
+            if (callView.presentationStarted) {
+                // 共有中はグリッドにしない。共有が終わったら Talk がグリッドに戻すよう「前の表示」をグリッドにしておく（langage 2026-12-08）
+                callView.lastIsGrid = true
+                w.push('grid deferred (presentation on), auto on')
+            } else {
+                callView.setCallViewMode({ token: '__TOKEN__', isGrid: true })
+                w.push('grid on, auto on (isGrid=' + callView.isGrid + ')')
+            }
             w.token = '__TOKEN__'
             w.lastSwitch = Date.now()
             w.auto = true
-            w.push('grid on, auto on (isGrid=' + callView.isGrid + ')')
         } catch (exception) {
             w.push('switch error: ' + exception)
         }
