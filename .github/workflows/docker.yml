@@ -10,6 +10,11 @@ on:
     - cron: '0 18 1 * *'
   workflow_dispatch:
 
+# 続けて直したとき、古いほうがあとから配られないように
+concurrency:
+  group: docker-image
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
