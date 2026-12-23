@@ -7,6 +7,7 @@
 # - Firefox は Debian の firefox-esr（長期サポート版）。作り直すたびに、その時点の新しい版が入る
 # - geckodriver は Debian にないので、入った Firefox に合う版を Selenium に選ばせて入れる
 # - Chromium は録画に使っていないので入れない
+# - procps（ps）は NAS の見張り recorder-check.sh が使う
 FROM debian:13-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -14,7 +15,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get -y upgrade \
  && apt-get -y install --no-install-recommends \
-      ca-certificates tzdata \
+      ca-certificates tzdata procps openssl \
       python3 python3-venv \
       ffmpeg pulseaudio pulseaudio-utils xvfb xauth \
       firefox-esr firefox-esr-l10n-ja \
